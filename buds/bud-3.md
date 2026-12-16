@@ -19,7 +19,9 @@ vendored crates that currently bridge to the JavaScript
 `topiary-web-tree-sitter-sys` -- and, with them, almost all
 target-specific code in Topiary. Grammars can be linked statically by
 the consumer or loaded at runtime from `.wasm` files, via a new, small
-loader crate.
+loader crate. `topiary-core` will additionally be built and tested for
+`wasm32-wasip2` and `wasm32-wasip3`, laying the groundwork for Topiary
+to be offered as a WebAssembly component in future.
 
 ## Motivation
 
@@ -73,7 +75,8 @@ configuration. This BUD is therefore limited to the library.
 ### Scope
 
 - `topiary-core` (and `topiary-queries`, which is only embedded
-  strings) will build and run on `wasm32-unknown-unknown`.
+  strings) will build and run on `wasm32-unknown-unknown`,
+  `wasm32-wasip2` and `wasm32-wasip3` (see [Targets](#targets)).
 
 - `topiary-cli`, `topiary-lsp`, `topiary-resolver` and `topiary-config`
   will be native-only. `topiary-config` in particular is excluded
@@ -83,6 +86,50 @@ configuration. This BUD is therefore limited to the library.
 
 - Updating the playground is out of scope and will follow separately.
 
+- Offering Topiary as a WebAssembly component, with a WIT interface,
+  is out of scope. This BUD ensures `topiary-core` is ready for it; the
+  interface itself warrants its own proposal.
+
+### Targets
+
+`wasm32-unknown-unknown` has no standard host interface: the host, in
+practice JavaScript via `wasm-bindgen` glue, defines everything. WASI
+is a standard system interface for WebAssembly, and the
+`wasm32-wasip2` and `wasm32-wasip3` targets produce *components*, whose
+interfaces are described in WIT and which any component host (e.g.
+wasmtime in Rust, Python or Go; jco for JavaScript) can use without
+bespoke glue. The targets serve different consumers, so all are
+supported:
+
+- **`wasm32-unknown-unknown` is the primary target.** It is the direct
+  route into browsers, via `wasm-bindgen`, and the only target on which
+  grammars can be loaded at runtime (see below).
+
+- **`wasm32-wasip2` and `wasm32-wasip3` are built and tested in CI.**
+  Once the facade is gone, `topiary-core` needs nothing specific to
+  either target, and they share all source, so the cost is a CI job
+  and a test per target. In exchange, Topiary is ready to be packaged
+  as a component -- usable from many languages and sandboxed by
+  construction -- without further work on the library. On WASI,
+  Tree-sitter and grammar scanners also link against the full
+  wasi-libc rather than Tree-sitter's minimal libc subset.
+
+  `wasm32-wasip3` became a tier 2 Rust target in Rust 1.100
+  ([rust-lang/rust#161940][wasip3-tier2]) and is a superset of
+  `wasm32-wasip2`. Its principal addition, native asynchronous
+  interfaces, offers little to a synchronous formatter, but it is where
+  the component ecosystem is heading, so a future WIT interface would
+  likely target it. `wasm32-wasip2`, meanwhile, runs on a wider range
+  of hosts today, and its JavaScript transpilation does not depend on
+  JavaScript Promise Integration (JSPI). Both are kept for now; one can
+  be dropped later if it ceases to earn its keep.
+
+Any target distinction that remains necessary -- only in the loader
+crate's `wasm-bindgen` shell -- must use `target_os` (`"unknown"`
+versus `"wasi"`) rather than `target_arch`: today's
+`cfg(target_arch = "wasm32")` gating is also true on WASI, which is
+one reason the current WASM build cannot work there either.
+
 ### One Tree-sitter runtime on all targets
 
 `topiary-core` will use the `tree-sitter` crate directly on every
@@ -90,7 +137,10 @@ target. On `wasm32-unknown-unknown`, its C runtime is compiled into the
 same WASM module as Topiary. This was verified with Tree-sitter 0.27.3:
 a module containing the runtime, a statically linked grammar and Rust
 code that parses and queries has no imports at all, and produces
-correct results under Node.
+correct results under Node. Likewise, on both `wasm32-wasip2` and
+`wasm32-wasip3`, a prototype in which `topiary-core` formats JSON with
+a statically linked grammar produces correct results under wasmtime
+and, after `jco transpile`, under Node.
 
 Consequently:
 
@@ -104,7 +154,11 @@ Consequently:
 ### Providing grammars
 
 `topiary-core` takes a `tree_sitter::Language` and is indifferent to its
-origin. On WASM, a consumer can provide one in either of two ways.
+origin. On `wasm32-unknown-unknown`, a consumer can provide one in
+either of two ways. On the WASI targets, only static linking is
+possible: a component's memory is encapsulated and WASI provides no
+means of instantiating modules, so grammars must be included when the
+component is built.
 
 **Statically.** The consumer compiles grammar sources into its own
 build (e.g. a `build.rs` using the `cc` crate) and obtains each
@@ -136,9 +190,9 @@ post-processing, and parsed correctly.
 The loader is structured as a functional core and an imperative shell.
 Parsing `dylink.0` and matching a module's imports against the host's
 exports are pure functions, testable natively; only instantiation
-requires `js-sys` and `wasm-bindgen`. The crate is not one of the
-workspace's default members and is not a dependency of any other
-Topiary crate.
+requires `js-sys` and `wasm-bindgen`, and is only built for
+`wasm32-unknown-unknown`. The crate is not one of the workspace's
+default members and is not a dependency of any other Topiary crate.
 
 Loading is asynchronous, as browsers restrict synchronous compilation
 of all but very small modules on the main thread. The public interface
@@ -156,8 +210,9 @@ Each step is a separate pull request:
 2. Retire `web-tree-sitter`: remove the facade's WASM implementation,
    core's WASM stubs, `topiary-config`'s WASM gating, and
    `topiary-web-tree-sitter-sys`.
-3. Add CI that builds `topiary-core` for `wasm32-unknown-unknown` and
-   runs a formatting smoke test with a statically linked grammar.
+3. Add CI that builds `topiary-core` for `wasm32-unknown-unknown`,
+   `wasm32-wasip2` and `wasm32-wasip3`, and runs a formatting smoke
+   test with a statically linked grammar on each.
 4. Remove `topiary-tree-sitter-facade`.
 5. Add the WASM grammar loader crate.
 6. Documentation.
@@ -194,6 +249,20 @@ It cannot run in a browser and does not address this problem. (It may
 be worth considering separately for the CLI, as a portable alternative
 to compiled shared libraries.)
 
+**Target WASI only.** `wasm32-wasip2` or `wasm32-wasip3` could replace
+`wasm32-unknown-unknown` altogether. However, grammars could then never
+be loaded at runtime, and browsers -- the motivating consumer -- would
+depend on `jco transpile` and WASI shims, which jco describes as
+experimental for browsers, rather than `wasm-bindgen`. Supporting all
+three targets costs little, as `topiary-core` has no target-specific
+code.
+
+**Only one WASI target.** Either `wasm32-wasip2` or `wasm32-wasip3`
+alone would halve the WASI CI cost. However, the targets serve
+different hosts today (see [Targets](#targets)), and the marginal cost
+of the second is small. Should the budget require it, `wasm32-wasip2`
+is the one to drop.
+
 **Static linking only.** This would avoid the loader crate entirely.
 However, it forces every grammar a consumer might want to be fixed at
 build time; runtime loading allows, for example, a playground to fetch
@@ -208,7 +277,17 @@ both are offered.
 
 - Building for WASM requires a C compiler targeting `wasm32`. In
   practice this is clang; on Nix, an *unwrapped* clang, as the wrapper
-  injects host-specific flags.
+  injects host-specific flags. The WASI targets additionally require
+  wasi-libc headers and the target's Rust standard library.
+  `wasm32-wasip3` also requires C code to be compiled with LLVM 23
+  (as its ABI keeps the stack pointer in a component-model context slot
+  rather than a global), and so requires Rust 1.100 or later. A
+  mismatched clang fails at link time, rather than silently.
+
+- Three WASM targets in CI rather than one. They share almost all code,
+  but `wasm32-unknown-unknown` and WASI exercise different C standard
+  libraries (Tree-sitter's subset versus wasi-libc), so both kinds are
+  tested; the two WASI targets differ in ABI and host interfaces.
 
 - Dynamic loading places requirements on the consumer's final
   artefact, which a library crate cannot impose: link arguments
@@ -221,9 +300,10 @@ both are offered.
   loading a native shared library. Memory given to a grammar is never
   reclaimed, as with native grammar loading today.
 
-- Grammars whose external scanners use C library functions beyond the
-  subset Tree-sitter provides will fail to link or to load. Only the
-  JSON and Bash grammars have been tried so far.
+- On `wasm32-unknown-unknown`, grammars whose external scanners use C
+  library functions beyond the subset Tree-sitter provides will fail to
+  link or to load. Only the JSON and Bash grammars have been tried so
+  far. (This does not apply on the WASI targets.)
 
 ## Backwards compatibility
 
@@ -244,11 +324,14 @@ both are offered.
 
 ## Testing strategy
 
-- CI builds `topiary-core` for `wasm32-unknown-unknown`.
+- CI builds `topiary-core` for `wasm32-unknown-unknown`,
+  `wasm32-wasip2` and `wasm32-wasip3`.
 
-- A smoke test, run under Node with `wasm-bindgen-test`, formats JSON
-  in WASM with a statically linked grammar and the query from
-  `topiary-queries`.
+- A smoke test formats JSON in WASM with a statically linked grammar
+  and the query from `topiary-queries`. The same test runs on all
+  targets: under Node with `wasm-bindgen-test` on
+  `wasm32-unknown-unknown`, and as an ordinary Rust test under wasmtime
+  on the WASI targets.
 
 - The loader's pure core (`dylink.0` parsing, import matching) is unit
   tested natively, including a property-based encode/decode
@@ -264,8 +347,9 @@ both are offered.
 
 ## Documentation impact
 
-- Topiary Book: a page on using `topiary-core` from WASM, covering
-  static and dynamic grammar provision and toolchain requirements; an
+- Topiary Book: a page on using `topiary-core` from WASM, covering the
+  supported targets and when to use which, static and dynamic grammar
+  provision, and toolchain requirements; an
   update to the web playground page's warning.
 
 - Crate documentation for `topiary-core`, noting WASM support, and a
@@ -292,7 +376,15 @@ both are offered.
   grammar repositories also publish `.wasm` builds with their
   releases.)
 
+- The use cases for, and shape of, a WIT interface for Topiary as a
+  component (e.g. which operations to export, and which grammars to
+  bundle). This is deferred to a future proposal.
+
+- Whether to keep `wasm32-wasip2` once WASIp3 hosts are widespread, and
+  which WASI version a future WIT interface should target.
+
 <!-- References -->
 
 [c-abi]: https://blog.rust-lang.org/2025/04/04/c-abi-changes-for-wasm32-unknown-unknown/
 [playground]: https://topiary.tweag.io/playground
+[wasip3-tier2]: https://github.com/rust-lang/rust/pull/161940
